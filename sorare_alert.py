@@ -301,8 +301,15 @@ def cmd_scan():
     query = load_query()
     pause = float(os.getenv("SCAN_PAUSE", "3.2"))  # reste sous la limite de 20 requêtes par minute
     max_pages = int(os.getenv("SCAN_MAX_PAGES", "3000"))
-    notify("Scan du marché lancé : je t'envoie toutes les cartes de Ligue 1 avec Skin actuellement en vente. Ça peut durer longtemps, sans message tant qu'il n'y en a pas.")
+    jours = float(os.getenv("SCAN_DAYS", "0") or 0)  # 0 = tout le marché ; sinon seulement les offres mises à jour récemment
+    if jours > 0:
+        depuis = (datetime.now(timezone.utc) - timedelta(days=jours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        depuis = "2020-01-01T00:00:00Z"
+    portee = f"mises à jour ces {jours:g} derniers jours" if jours > 0 else "actuellement en vente"
+    notify(f"Scan du marché lancé : je t'envoie les cartes de Ligue 1 avec Skin {portee}. Pas de message tant qu'il n'y en a pas.")
     after, pages, examinees, vues, trouvees, tampon = None, 0, 0, set(), 0, []
+    depuis_tampon = 0.0  # heure d'arrivée de la plus ancienne carte pas encore envoyée
 
     def vider():
         nonlocal tampon
@@ -312,7 +319,7 @@ def cmd_scan():
             time.sleep(1)
 
     while pages < max_pages:
-        data = gql(query, {"first": PAGE_SIZE, "after": after, "since": "2020-01-01T00:00:00Z"})
+        data = gql(query, {"first": PAGE_SIZE, "after": after, "since": depuis})
         if "errors" in data:
             msg = data["errors"][0].get("message")
             print("Erreur GraphQL :", msg)
@@ -334,9 +341,13 @@ def cmd_scan():
                     continue
                 offer["_club"], offer["_ligue"] = res
             trouvees += 1
+            if not tampon:
+                depuis_tampon = time.time()
             tampon.append(offer)
             if len(tampon) >= 8:
                 vider()
+        if tampon and time.time() - depuis_tampon >= 120:  # on n'attend jamais plus de 2 minutes pour envoyer
+            vider()
         pages += 1
         if pages % 20 == 0:
             print(f"{pages} pages, {examinees} offres examinées, {trouvees} cartes trouvées")
