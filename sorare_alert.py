@@ -6,6 +6,7 @@ Usage :
   python sorare_alert.py schema   # cherche les champs "skin" dans le schéma Sorare
   python sorare_alert.py test     # envoie une notification de test
   python sorare_alert.py run      # surveille le marché en boucle
+  python sorare_alert.py scan     # une seule fois : liste toutes les cartes skinnées déjà en vente
   python sorare_alert.py once     # une seule vérification
   python sorare_alert.py window   # vérifie chaque minute pendant ~28 min (GitHub Actions)
 
@@ -152,10 +153,10 @@ def summarize(offer):
     joueur = first_value(offer, "displayName") or "Joueur ?"
     club = offer.get("_club", "")
     cents = first_value(offer, "eurCents")
-    prix = f"{int(cents) / 100:.2f} EUR" if cents else "prix ?"
+    prix = f" : {int(cents) / 100:.2f} EUR" if cents else ""
     slug = first_value(offer, "slug")
     lien = f"\nhttps://sorare.com/football/cards/{slug}" if slug else ""
-    return f"- {joueur} ({club}) : {prix}{lien}"
+    return f"- {joueur} ({club}){prix}{lien}"
 
 
 def league_of(offer):
@@ -268,6 +269,76 @@ def cmd_window():
         save_seen(seen)
 
 
+def gql(query, variables, tentatives=4):
+    """Requête GraphQL avec nouvel essai si Sorare répond « trop de requêtes » (429)."""
+    for _ in range(tentatives):
+        r = requests.post(
+            API,
+            headers=headers(),
+            json={"query": query, "variables": variables},
+            timeout=30,
+        )
+        if r.status_code == 429:
+            print("Trop de requêtes, pause d'une minute...")
+            time.sleep(60)
+            continue
+        return r.json()
+    return {"errors": [{"message": "Sorare répond trop de requêtes (429)"}]}
+
+
+def cmd_scan():
+    """Parcourt TOUTES les offres football en vente et envoie les cartes skinnées de Ligue 1 (une seule fois)."""
+    query = load_query()
+    pause = float(os.getenv("SCAN_PAUSE", "3.2"))  # reste sous la limite de 20 requêtes par minute
+    max_pages = int(os.getenv("SCAN_MAX_PAGES", "3000"))
+    notify("Scan du marché lancé : je t'envoie toutes les cartes de Ligue 1 avec Skin actuellement en vente. Ça peut durer longtemps, sans message tant qu'il n'y en a pas.")
+    after, pages, examinees, vues, trouvees, tampon = None, 0, 0, set(), 0, []
+
+    def vider():
+        nonlocal tampon
+        if tampon:
+            notify("Cartes en vente (Skin, Ligue 1) :\n" + "\n".join(summarize(o) for o in tampon))
+            tampon = []
+            time.sleep(1)
+
+    while pages < max_pages:
+        data = gql(query, {"first": 50, "after": after, "since": "2020-01-01T00:00:00Z"})
+        if "errors" in data:
+            msg = data["errors"][0].get("message")
+            print("Erreur GraphQL :", msg)
+            notify(f"Scan arrêté par une erreur : {msg}")
+            break
+        info = ((data.get("data") or {}).get("tokens") or {}).get("liveSingleSaleOffers") or {}
+        for offer in walk(info.get("nodes")):
+            oid = offer.get("id")
+            if not oid or oid in vues or "senderSide" not in offer:
+                continue
+            vues.add(oid)
+            examinees += 1
+            if not has_skin(offer):
+                continue
+            time.sleep(pause)
+            res = league_of(offer)
+            if res is not None:
+                if LEAGUE_KEYWORD not in res[1].lower():
+                    continue
+                offer["_club"], offer["_ligue"] = res
+            trouvees += 1
+            tampon.append(offer)
+            if len(tampon) >= 8:
+                vider()
+        pages += 1
+        if pages % 20 == 0:
+            print(f"{pages} pages, {examinees} offres examinées, {trouvees} cartes trouvées")
+        page = info.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            break
+        after = page.get("endCursor")
+        time.sleep(pause)
+    vider()
+    notify(f"Scan terminé : {examinees} offres examinées, {trouvees} cartes de Ligue 1 avec Skin trouvées.")
+
+
 def cmd_run():
     premier = not os.path.exists(SEEN_FILE)
     seen = load_seen()
@@ -288,6 +359,8 @@ if __name__ == "__main__":
         cmd_schema()
     elif action == "window":
         cmd_window()
+    elif action == "scan":
+        cmd_scan()
     elif action == "once":
         cmd_once()
     elif action == "test":
