@@ -2,6 +2,10 @@ name: Scan complet Sorare
 
 on:
   workflow_dispatch:   # se lance uniquement à la main
+    inputs:
+      jours:
+        description: "Offres mises à jour ces X derniers jours (0 = tout le marché)"
+        default: "2"
 
 permissions:
   contents: read
@@ -24,4 +28,5 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SCAN_DAYS: ${{ inputs.jours }}
         run: python sorare_alert.py scan
