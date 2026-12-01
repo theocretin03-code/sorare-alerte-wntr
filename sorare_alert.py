@@ -31,7 +31,10 @@ SCHEMA_URL = "https://api.sorare.com/graphql/schema"
 SEEN_FILE = "seen.json"
 POLL = int(os.getenv("POLL_SECONDS", "60"))
 LOOKBACK_MIN = int(os.getenv("LOOKBACK_MINUTES", "10"))  # on regarde les offres mises à jour dans les X dernières minutes
-MAX_PAGES = int(os.getenv("MAX_PAGES", "8"))
+MAX_PAGES = int(os.getenv("MAX_PAGES", "12"))
+# Sans clé API, Sorare refuse les requêtes trop « complexes » (max 500) : on lit donc de petites pages.
+PAGE_SIZE = int(os.getenv("PAGE_SIZE", "20"))
+CHECK_OK = False  # vrai si la dernière vérification s'est bien passée
 LEAGUE_KEYWORD = os.getenv("LEAGUE_KEYWORD", "ligue 1").lower()
 ALERT_MODE = os.getenv("ALERT_MODE", "skin")  # "skin" = seulement les cartes skinnées de Ligue 1 ; "all" = toutes les nouvelles cartes (sans filtre de ligue)
 
@@ -56,7 +59,6 @@ query LiveOffers($first: Int!, $after: String, $since: ISO8601DateTime) {
             ... on Card { cardSkin { __typename } }
           }
         }
-        receiverSide { amounts { eurCents } }
       }
     }
   }
@@ -179,17 +181,20 @@ def league_of(offer):
         return None
 
 
-def check(seen, query, silent=False):
+def check(seen, query, silent=False, since_dt=None):
     """Une vérification du marché. Renvoie True si de nouvelles offres ont été vues."""
+    global CHECK_OK
+    CHECK_OK = False
     nouvelles = []
     try:
-        since = (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        depuis = since_dt or (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MIN))
+        since = depuis.strftime("%Y-%m-%dT%H:%M:%SZ")
         pages, after = [], None
         for _ in range(MAX_PAGES):
             r = requests.post(
                 API,
                 headers=headers(),
-                json={"query": query, "variables": {"first": 50, "after": after, "since": since}},
+                json={"query": query, "variables": {"first": PAGE_SIZE, "after": after, "since": since}},
                 timeout=30,
             )
             data = r.json()
@@ -221,6 +226,7 @@ def check(seen, query, silent=False):
     except Exception as e:  # réseau, JSON, etc.
         print("Erreur :", e)
         return False
+    CHECK_OK = True
     if nouvelles and not silent:
         lignes = [summarize(o) for o in nouvelles[:10]]
         plus = f"\n(+ {len(nouvelles) - 10} autres)" if len(nouvelles) > 10 else ""
@@ -258,10 +264,14 @@ def cmd_window():
     if premier:  # premier lancement : on note l'existant sans alerter
         check(seen, query, silent=True)
         save_seen(seen)
+    since_dt = None  # première vérification : fenêtre de LOOKBACK_MINUTES
     while True:
-        if check(seen, query):
+        t0 = datetime.now(timezone.utc)
+        if check(seen, query, since_dt=since_dt):
             changed = True
             save_seen(seen)  # sauvegarde immédiate, au cas où le job serait coupé
+        if CHECK_OK:  # ensuite : seulement ce qui a bougé depuis la dernière vérification réussie
+            since_dt = t0 - timedelta(seconds=120)
         if time.time() + POLL >= end:
             break
         time.sleep(POLL)
@@ -302,7 +312,7 @@ def cmd_scan():
             time.sleep(1)
 
     while pages < max_pages:
-        data = gql(query, {"first": 50, "after": after, "since": "2020-01-01T00:00:00Z"})
+        data = gql(query, {"first": PAGE_SIZE, "after": after, "since": "2020-01-01T00:00:00Z"})
         if "errors" in data:
             msg = data["errors"][0].get("message")
             print("Erreur GraphQL :", msg)
@@ -347,9 +357,13 @@ def cmd_run():
         check(seen, query, silent=True)
         save_seen(seen)
     print(f"Surveillance lancée (toutes les {POLL}s). Ctrl+C pour arrêter.")
+    since_dt = None
     while True:
-        if check(seen, query):
+        t0 = datetime.now(timezone.utc)
+        if check(seen, query, since_dt=since_dt):
             save_seen(seen)
+        if CHECK_OK:
+            since_dt = t0 - timedelta(seconds=120)
         time.sleep(POLL)
 
 
