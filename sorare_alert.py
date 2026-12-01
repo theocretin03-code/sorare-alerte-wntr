@@ -94,11 +94,13 @@ def notify(text):
         sent = True
     tok, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if tok and chat:
-        requests.post(
+        rep = requests.post(
             f"https://api.telegram.org/bot{tok}/sendMessage",
             data={"chat_id": chat, "text": text},
             timeout=15,
         )
+        if rep.status_code != 200:
+            print("Telegram a refusé le message :", rep.text)
         sent = True
     if not sent:
         print("[alerte]", text)
@@ -245,6 +247,8 @@ def cmd_once():
 def cmd_window():
     """Vérifie toutes les POLL secondes pendant RUN_SECONDS, puis s'arrête (GitHub Actions)."""
     run_seconds = int(os.getenv("RUN_SECONDS", "1700"))
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":  # lancement manuel : message de confirmation
+        notify("Bot Sorare démarré : tu seras alerté ici pour les cartes skinnées de Ligue 1.")
     premier = not os.path.exists(SEEN_FILE)
     seen = load_seen()
     query = load_query()
