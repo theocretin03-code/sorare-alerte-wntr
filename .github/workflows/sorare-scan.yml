@@ -1,0 +1,27 @@
+name: Scan complet Sorare
+
+on:
+  workflow_dispatch:   # se lance uniquement à la main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sorare-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Scanner tout le marché
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python sorare_alert.py scan
