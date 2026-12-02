@@ -16,10 +16,11 @@ Variables d'environnement :
   SORARE_APIKEY                  (facultatif) clé API, limite de requêtes plus haute
   POLL_SECONDS                   (défaut 60) ; sans clé API : 20 requêtes/min max
   QUERY_FILE                     (facultatif) fichier .graphql qui remplace la requête par défaut
-  LEAGUE_KEYWORD                 (défaut "English League Players,Premier League" : noms exacts acceptés, séparés par des virgules)
+  LEAGUE_KEYWORD                 (défaut "English League Players,Premier League,Ligue 1" : noms exacts acceptés, séparés par des virgules)
 """
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 import sys
 import time
@@ -37,8 +38,8 @@ PAGE_SIZE = int(os.getenv("PAGE_SIZE", "20"))
 CHECK_OK = False  # vrai si la dernière vérification s'est bien passée
 # Noms exacts acceptés pour le championnat, séparés par des virgules.
 # Sorare range les joueurs de Premier League sous « English League Players ».
-LEAGUE_NAMES = [n.strip().lower() for n in os.getenv("LEAGUE_KEYWORD", "English League Players,Premier League").split(",") if n.strip()]
-LEAGUE_LABEL = os.getenv("LEAGUE_LABEL", "Premier League")
+LEAGUE_NAMES = [n.strip().lower() for n in os.getenv("LEAGUE_KEYWORD", "English League Players,Premier League,Ligue 1").split(",") if n.strip()]
+LEAGUE_LABEL = os.getenv("LEAGUE_LABEL", "Premier League et Ligue 1")
 
 
 def is_target_league(nom):
@@ -77,7 +78,7 @@ query LiveOffers($first: Int!, $after: String, $since: ISO8601DateTime) {
 # est donc demandée à part, seulement pour les cartes skinnées (voir league_of).
 LEAGUE_QUERY = """
 query L($slug: String!) {
-  football { card(slug: $slug) { anyPlayer { activeClub { name domesticLeague { name } } } } }
+  football { card(slug: $slug) { anyPlayer { slug activeClub { name domesticLeague { name } } } } }
 }
 """
 
@@ -158,27 +159,115 @@ def first_value(node, key):
     return None
 
 
+# Prix le plus bas d'un joueur (carte la moins chère en vente). NON TESTÉ sur la vraie API :
+# les noms de champs viennent du schéma, mais le résultat n'a pas été vérifié.
+FLOOR_QUERY = """
+query F($slug: String!, $inSeason: Boolean, $rarity: Rarity) {
+  football { player(slug: $slug) { lowestPriceAnyCard(inSeason: $inSeason, rarity: $rarity) {
+    slug liveSingleSaleOffer { receiverSide { amounts { eurCents wei referenceCurrency } } } } } }
+}
+"""
+FLOOR_QUERY_NO_WEI = FLOOR_QUERY.replace("eurCents wei referenceCurrency", "eurCents referenceCurrency")
+RARITY = os.getenv("FLOOR_RARITY", "limited")
+_floor_cache = {}
+_rate_cache = {"t": 0.0, "v": None}
+
+
+def season_year():
+    """Année de début de la saison en cours (la saison commence l'été). Réglable avec CURRENT_SEASON."""
+    if os.getenv("CURRENT_SEASON"):
+        return int(os.environ["CURRENT_SEASON"])
+    now = datetime.now(timezone.utc)
+    return now.year if now.month >= 7 else now.year - 1
+
+
+def card_year(slug):
+    """Année de saison lue dans l'identifiant de la carte (ex. matthieu-udol-2025-limited-924 -> 2025)."""
+    m = re.search(r"-(\d{4})-(?:limited|rare|super_rare|unique|common)-\d+$", slug or "")
+    return int(m.group(1)) if m else None
+
+
+def eth_eur():
+    """Cours ETH/EUR approximatif (CoinGecko), gardé 10 minutes."""
+    if _rate_cache["v"] and time.time() - _rate_cache["t"] < 600:
+        return _rate_cache["v"]
+    try:
+        r = requests.get("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=eur", timeout=10)
+        _rate_cache.update(t=time.time(), v=float(r.json()["ethereum"]["eur"]))
+        return _rate_cache["v"]
+    except Exception as e:
+        print("Cours ETH indisponible :", e)
+        return None
+
+
+def euros(x):
+    return f"{x:,.2f}".replace(",", " ").replace(".", ",") + " €"
+
+
+def floor_text(offer, player_slug):
+    """Ligne « Prix le plus bas In-Season/Classic : ... » ou chaîne vide si on ne peut pas la calculer."""
+    year = card_year(first_value(offer, "slug"))
+    if not player_slug or year is None:
+        return ""
+    in_season = year == season_year()
+    label = "In-Season" if in_season else "Classic"
+    cle = (player_slug, in_season)
+    hit = _floor_cache.get(cle)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    var = {"slug": player_slug, "inSeason": in_season, "rarity": RARITY}
+    r = gql(FLOOR_QUERY, var)
+    if "errors" in r:  # le champ « wei » est peut-être refusé : on réessaie sans lui
+        r = gql(FLOOR_QUERY_NO_WEI, var)
+    if "errors" in r:
+        print("Erreur prix plancher :", r["errors"][0].get("message"))
+        return ""
+    try:
+        carte = r["data"]["football"]["player"]["lowestPriceAnyCard"]
+        if not carte:
+            txt = f"Prix le plus bas {label} : aucune carte en vente"
+        else:
+            amounts = ((carte.get("liveSingleSaleOffer") or {}).get("receiverSide") or {}).get("amounts") or {}
+            if isinstance(amounts, list):
+                amounts = amounts[0] if amounts else {}
+            cents, wei = amounts.get("eurCents"), amounts.get("wei")
+            if cents:
+                prix = euros(int(cents) / 100)
+            elif isinstance(wei, (int, str)) and str(wei).isdigit():
+                eth = int(wei) / 1e18
+                taux = eth_eur()
+                prix = f"≈ {euros(eth * taux)} ({eth:.4f} ETH)" if taux else f"{eth:.4f} ETH"
+            else:
+                prix = "prix indisponible"
+            txt = f"Prix le plus bas {label} : {prix}"
+    except Exception as e:
+        print("Erreur lecture prix :", e)
+        return ""
+    _floor_cache[cle] = (time.time(), txt)
+    return txt
+
+
 def summarize(offer):
-    """Une ligne lisible : joueur, club, prix, lien."""
+    """Texte d'une carte : joueur, club, prix le plus bas, lien."""
     joueur = first_value(offer, "displayName") or "Joueur ?"
     club = offer.get("_club", "")
-    cents = first_value(offer, "eurCents")
-    prix = f" : {int(cents) / 100:.2f} EUR" if cents else ""
     slug = first_value(offer, "slug")
     lien = f"\nhttps://sorare.com/football/cards/{slug}" if slug else ""
-    return f"- {joueur} ({club}){prix}{lien}"
+    plancher = f"\n{offer['_floor']}" if offer.get("_floor") else ""
+    return f"- {joueur} ({club}){plancher}{lien}"
 
 
 def league_of(offer):
-    """Renvoie (club, ligue) de la carte, ou None si la recherche échoue."""
+    """Renvoie (club, ligue, slug du joueur) de la carte, ou None si la recherche échoue."""
     slug = first_value(offer, "slug")
     if not slug:
         return None
     try:
         r = gql(LEAGUE_QUERY, {"slug": slug})
-        club = r["data"]["football"]["card"]["anyPlayer"]["activeClub"] or {}
+        joueur = r["data"]["football"]["card"]["anyPlayer"]
+        club = joueur.get("activeClub") or {}
         ligue = (club.get("domesticLeague") or {}).get("name", "")
-        return club.get("name", ""), ligue
+        return club.get("name", ""), ligue, joueur.get("slug")
     except Exception as e:
         print("Erreur ligue :", e)
         return None
@@ -222,7 +311,8 @@ def check(seen, query, silent=False, since_dt=None):
                 if info is not None:
                     if not is_target_league(info[1]):
                         continue
-                    offer["_club"], offer["_ligue"] = info
+                    offer["_club"], offer["_ligue"], pslug = info
+                    offer["_floor"] = floor_text(offer, pslug)
             else:
                 seen.add(oid)
             nouvelles.append(offer)
@@ -350,7 +440,9 @@ def cmd_scan():
             if res is not None:
                 if not is_target_league(res[1]):
                     continue
-                offer["_club"], offer["_ligue"] = res
+                offer["_club"], offer["_ligue"], pslug = res
+                time.sleep(pause)
+                offer["_floor"] = floor_text(offer, pslug)
             trouvees += 1
             if not tampon:
                 depuis_tampon = time.time()
