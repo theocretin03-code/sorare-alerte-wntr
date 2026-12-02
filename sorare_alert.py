@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Alerte Sorare : cartes Ligue 1 avec Skin WNTR mises en vente.
+Alerte Sorare : cartes Premier League avec Skin WNTR mises en vente.
 
 Usage :
   python sorare_alert.py schema   # cherche les champs "skin" dans le schéma Sorare
@@ -16,7 +16,7 @@ Variables d'environnement :
   SORARE_APIKEY                  (facultatif) clé API, limite de requêtes plus haute
   POLL_SECONDS                   (défaut 60) ; sans clé API : 20 requêtes/min max
   QUERY_FILE                     (facultatif) fichier .graphql qui remplace la requête par défaut
-  LEAGUE_KEYWORD                 (défaut "ligue 1")
+  LEAGUE_KEYWORD                 (défaut "English League Players,Premier League" : noms exacts acceptés, séparés par des virgules)
 """
 import json
 import os
@@ -35,8 +35,16 @@ MAX_PAGES = int(os.getenv("MAX_PAGES", "12"))
 # Sans clé API, Sorare refuse les requêtes trop « complexes » (max 500) : on lit donc de petites pages.
 PAGE_SIZE = int(os.getenv("PAGE_SIZE", "20"))
 CHECK_OK = False  # vrai si la dernière vérification s'est bien passée
-LEAGUE_KEYWORD = os.getenv("LEAGUE_KEYWORD", "ligue 1").lower()
-ALERT_MODE = os.getenv("ALERT_MODE", "skin")  # "skin" = seulement les cartes skinnées de Ligue 1 ; "all" = toutes les nouvelles cartes (sans filtre de ligue)
+# Noms exacts acceptés pour le championnat, séparés par des virgules.
+# Sorare range les joueurs de Premier League sous « English League Players ».
+LEAGUE_NAMES = [n.strip().lower() for n in os.getenv("LEAGUE_KEYWORD", "English League Players,Premier League").split(",") if n.strip()]
+LEAGUE_LABEL = os.getenv("LEAGUE_LABEL", "Premier League")
+
+
+def is_target_league(nom):
+    """Le championnat de la carte est-il celui qu'on cherche ? (nom exact, pour éviter par exemple une autre « Premier League »)"""
+    return (nom or "").strip().lower() in LEAGUE_NAMES
+ALERT_MODE = os.getenv("ALERT_MODE", "skin")  # "skin" = seulement les cartes skinnées du championnat choisi ; "all" = toutes les nouvelles cartes (sans filtre de ligue)
 
 # ---------------------------------------------------------------------------
 # REQUÊTE PAR DÉFAUT : point de départ écrit de mémoire, NON TESTÉ.
@@ -167,13 +175,8 @@ def league_of(offer):
     if not slug:
         return None
     try:
-        r = requests.post(
-            API,
-            headers=headers(),
-            json={"query": LEAGUE_QUERY, "variables": {"slug": slug}},
-            timeout=30,
-        )
-        club = r.json()["data"]["football"]["card"]["anyPlayer"]["activeClub"] or {}
+        r = gql(LEAGUE_QUERY, {"slug": slug})
+        club = r["data"]["football"]["card"]["anyPlayer"]["activeClub"] or {}
         ligue = (club.get("domesticLeague") or {}).get("name", "")
         return club.get("name", ""), ligue
     except Exception as e:
@@ -217,7 +220,7 @@ def check(seen, query, silent=False, since_dt=None):
                 seen.add(oid)  # on ne revérifie pas cette offre à chaque minute
                 info = league_of(offer)
                 if info is not None:
-                    if LEAGUE_KEYWORD not in info[1].lower():
+                    if not is_target_league(info[1]):
                         continue
                     offer["_club"], offer["_ligue"] = info
             else:
@@ -230,7 +233,7 @@ def check(seen, query, silent=False, since_dt=None):
     if nouvelles and not silent:
         lignes = [summarize(o) for o in nouvelles[:10]]
         plus = f"\n(+ {len(nouvelles) - 10} autres)" if len(nouvelles) > 10 else ""
-        notify("Cartes en vente (Skin, Ligue 1) :\n" + "\n".join(lignes) + plus)
+        notify(f"Cartes en vente (Skin, {LEAGUE_LABEL}) :\n" + "\n".join(lignes) + plus)
     return bool(nouvelles)
 
 
@@ -255,7 +258,7 @@ def cmd_window():
     """Vérifie toutes les POLL secondes pendant RUN_SECONDS, puis s'arrête (GitHub Actions)."""
     run_seconds = int(os.getenv("RUN_SECONDS", "1700"))
     if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":  # lancement manuel : message de confirmation
-        notify("Bot Sorare démarré : tu seras alerté ici pour les cartes skinnées de Ligue 1.")
+        notify(f"Bot Sorare démarré : tu seras alerté ici pour les cartes skinnées de {LEAGUE_LABEL}.")
     premier = not os.path.exists(SEEN_FILE)
     seen = load_seen()
     query = load_query()
@@ -279,9 +282,9 @@ def cmd_window():
         save_seen(seen)
 
 
-def gql(query, variables, tentatives=4):
-    """Requête GraphQL avec nouvel essai si Sorare répond « trop de requêtes » (429)."""
-    for _ in range(tentatives):
+def gql(query, variables, tentatives=8):
+    """Requête GraphQL. Si Sorare répond « trop de requêtes » (429), on attend de plus en plus longtemps."""
+    for i in range(tentatives):
         r = requests.post(
             API,
             headers=headers(),
@@ -289,17 +292,25 @@ def gql(query, variables, tentatives=4):
             timeout=30,
         )
         if r.status_code == 429:
-            print("Trop de requêtes, pause d'une minute...")
-            time.sleep(60)
+            try:
+                attente = int(r.headers.get("Retry-After", 0))
+            except ValueError:
+                attente = 0
+            attente = max(attente, 60) + 30 * i
+            print(f"Trop de requêtes (429), pause de {attente}s (essai {i + 1}/{tentatives})...")
+            time.sleep(attente)
             continue
-        return r.json()
-    return {"errors": [{"message": "Sorare répond trop de requêtes (429)"}]}
+        try:
+            return r.json()
+        except ValueError:
+            time.sleep(10)
+    return {"errors": [{"message": "Sorare répond trop de requêtes (429) ou une réponse illisible, même après plusieurs pauses"}]}
 
 
 def cmd_scan():
-    """Parcourt TOUTES les offres football en vente et envoie les cartes skinnées de Ligue 1 (une seule fois)."""
+    """Parcourt TOUTES les offres football en vente et envoie les cartes skinnées du championnat choisi (une seule fois)."""
     query = load_query()
-    pause = float(os.getenv("SCAN_PAUSE", "3.2"))  # reste sous la limite de 20 requêtes par minute
+    pause = float(os.getenv("SCAN_PAUSE", "5"))  # environ 12 requêtes par minute, large marge sous la limite de Sorare
     max_pages = int(os.getenv("SCAN_MAX_PAGES", "3000"))
     jours = float(os.getenv("SCAN_DAYS", "0") or 0)  # 0 = tout le marché ; sinon seulement les offres mises à jour récemment
     if jours > 0:
@@ -307,14 +318,14 @@ def cmd_scan():
     else:
         depuis = "2020-01-01T00:00:00Z"
     portee = f"mises à jour ces {jours:g} derniers jours" if jours > 0 else "actuellement en vente"
-    notify(f"Scan du marché lancé : je t'envoie les cartes de Ligue 1 avec Skin {portee}. Pas de message tant qu'il n'y en a pas.")
+    notify(f"Scan du marché lancé : je t'envoie les cartes de {LEAGUE_LABEL} avec Skin {portee}. Pas de message tant qu'il n'y en a pas.")
     after, pages, examinees, vues, trouvees, tampon = None, 0, 0, set(), 0, []
     depuis_tampon = 0.0  # heure d'arrivée de la plus ancienne carte pas encore envoyée
 
     def vider():
         nonlocal tampon
         if tampon:
-            notify("Cartes en vente (Skin, Ligue 1) :\n" + "\n".join(summarize(o) for o in tampon))
+            notify(f"Cartes en vente (Skin, {LEAGUE_LABEL}) :\n" + "\n".join(summarize(o) for o in tampon))
             tampon = []
             time.sleep(1)
 
@@ -337,7 +348,7 @@ def cmd_scan():
             time.sleep(pause)
             res = league_of(offer)
             if res is not None:
-                if LEAGUE_KEYWORD not in res[1].lower():
+                if not is_target_league(res[1]):
                     continue
                 offer["_club"], offer["_ligue"] = res
             trouvees += 1
@@ -357,7 +368,7 @@ def cmd_scan():
         after = page.get("endCursor")
         time.sleep(pause)
     vider()
-    notify(f"Scan terminé : {examinees} offres examinées, {trouvees} cartes de Ligue 1 avec Skin trouvées.")
+    notify(f"Scan terminé : {examinees} offres examinées, {trouvees} cartes de {LEAGUE_LABEL} avec Skin trouvées.")
 
 
 def cmd_run():
